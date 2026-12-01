@@ -131,12 +131,73 @@ async function verifyAdminUser(c: any) {
 const NOTIFY_EMAILS = ["unmesh.wadekar@hexanovate.com", "kalpesh.wadekar@hexanovate.com"];
 const SMTP_FROM     = "noreply@ujjwalawadekar.com";
 
+// Keep edge-function work alive after the HTTP response has been sent
+// (otherwise PDF generation + email can be cut off when the worker is recycled).
+function bg(p: Promise<unknown>) {
+  const rt = (globalThis as any).EdgeRuntime;
+  if (rt?.waitUntil) { try { rt.waitUntil(p.catch(() => {})); return; } catch { /* fall through */ } }
+  p.catch(() => {});
+}
+
+// Fallback transport: SMTP (e.g. Gmail app password). Port 465 = implicit TLS;
+// Supabase Edge Functions block outbound 25/587.
+async function sendViaSmtp(
+  subject: string, html: string, recipients: string[],
+  attachments?: { filename: string; content: string }[],
+) {
+  const user = Deno.env.get("SMTP_USER");
+  const pass = Deno.env.get("SMTP_PASS");
+  if (!user || !pass) return { ok: false, reason: "smtp not configured" };
+  try {
+    const { SMTPClient } = await import("https://deno.land/x/denomailer@1.6.0/mod.ts");
+    const client = new SMTPClient({
+      connection: {
+        hostname: Deno.env.get("SMTP_HOST") || "smtp.gmail.com",
+        port: Number(Deno.env.get("SMTP_PORT") || "465"),
+        tls: true,
+        auth: { username: user, password: pass },
+      },
+    });
+    await client.send({
+      from: `SRUBF <${user}>`,
+      to: recipients,
+      replyTo: "team@srubf.com",
+      subject,
+      html,
+      attachments: (attachments || []).map(a => ({
+        filename: a.filename, content: a.content, encoding: "base64", contentType: "application/pdf",
+      })),
+    });
+    await client.close();
+    console.log(`[EMAIL] ✅ Sent via SMTP "${subject}" → ${recipients.join(", ")}`);
+    return { ok: true, via: "smtp" };
+  } catch (e) {
+    console.log(`[EMAIL] ❌ SMTP FAILED "${subject}" | error=${String(e).slice(0, 400)}`);
+    return { ok: false, reason: "smtp: " + String(e).slice(0, 300) };
+  }
+}
+
+// Resend first; if it fails or isn't configured, fall back to SMTP.
 async function sendEmail(
   subject: string,
   html: string,
   to: string | string[] = NOTIFY_EMAILS,
   attachments?: { filename: string; content: string }[],
-) {
+): Promise<{ ok: boolean; via?: string; reason?: string; messageId?: string }> {
+  const primary = await sendViaResend(subject, html, to, attachments);
+  if (primary.ok) return { ...primary, via: "resend" };
+  const recipients = Array.isArray(to) ? to : [to];
+  const fallback = await sendViaSmtp(subject, html, recipients, attachments);
+  if (fallback.ok) return fallback;
+  return { ok: false, reason: `resend: ${primary.reason} | ${fallback.reason}` };
+}
+
+async function sendViaResend(
+  subject: string,
+  html: string,
+  to: string | string[] = NOTIFY_EMAILS,
+  attachments?: { filename: string; content: string }[],
+): Promise<{ ok: boolean; reason?: string; messageId?: string }> {
   const apiKey = Deno.env.get("RESEND_API_KEY");
   if (!apiKey) {
     console.log("[EMAIL] RESEND_API_KEY not set — skipping:", subject);
@@ -1345,6 +1406,75 @@ app.post("/make-server-a0af4170/razorpay/verify", async (c) => {
   } catch (e) { console.log("[razorpay] Verify error:", e); return c.json({ verified: false }); }
 });
 
+// Records a captured Razorpay payment as a donation (idempotent) and emails the receipt.
+// Shared by the webhook and the admin reconcile endpoint.
+async function recordCapturedPayment(payment: any, awaitEmail = false) {
+  const paymentId = payment.id;
+  const orderId   = payment.order_id;
+  const amountINR = Math.round(payment.amount / 100);
+
+  const alreadyRecorded = await kv.get(`payment-recorded:${paymentId}`) as any;
+  if (alreadyRecorded) return { duplicate: true, donationId: alreadyRecorded.donationId };
+
+  const intent = (await kv.get(`donation-intent:${orderId}`)) as any || {};
+  const donationId = `don-${crypto.randomUUID()}`;
+  const receiptNo  = await getNextReceiptNo();
+  const donation = {
+    id:               donationId,
+    userId:           "guest",
+    userName:         intent.userName && intent.userName !== "Anonymous" ? intent.userName : (payment.email?.split("@")[0] || intent.userName || "Donor"),
+    userEmail:        intent.userEmail  || payment.email || "",
+    causeId:          intent.causeId    || "general",
+    causeName:        intent.causeName  || "General Fund",
+    amount:           amountINR,
+    currency:         "INR",
+    frequency:        intent.frequency  || "one-time",
+    donorType:        intent.donorType  || "indian",
+    pan:              intent.pan        || "",
+    phone:            intent.phone      || payment.contact || "",
+    address:          intent.address    || "",
+    country:          intent.country    || "India",
+    paymentId,
+    razorpayOrderId:  orderId,
+    status:           "success" as const,
+    certificate80G:   !!intent.certificate80G,
+    createdAt:        payment.created_at ? new Date(payment.created_at * 1000).toISOString() : new Date().toISOString(),
+    receiptNo,
+    paymentMode:      "Online",
+    impactDescription: "",
+  };
+
+  await kv.set(`donation:${donationId}`, donation);
+  await kv.set(`payment-recorded:${paymentId}`, { donationId, ts: Date.now() });
+  await kv.del(`donation-intent:${orderId}`).catch(() => {});
+  console.log(`[webhook] ✅ Donation saved: ${donationId} paymentId=${paymentId} amount=${amountINR}`);
+
+  const recipients = [...NOTIFY_EMAILS];
+  if (donation.userEmail && !NOTIFY_EMAILS.includes(donation.userEmail)) recipients.push(donation.userEmail);
+  const cause80GEnabled = await getCause80GEnabled(donation.causeId);
+  const send80G = cause80GEnabled && donation.certificate80G;
+  const emailHTML = generateThankYouEmailHTML(donation, send80G);
+  const subject = send80G
+    ? `✅ Income Tax Deduction Certificate: ${receiptNo} | ${donation.userName} | ₹${amountINR.toLocaleString("en-IN")}`
+    : `✅ Donation Receipt: ${receiptNo} | ${donation.userName} | ₹${amountINR.toLocaleString("en-IN")}`;
+  const emailJob = generateCertificatePDFBytes(donation)
+    .then(pdfBytes => {
+      const fname = send80G
+        ? `Income-Tax-Certificate-${receiptNo.replace(/\//g, "-")}.pdf`
+        : `Donation-Receipt-${receiptNo.replace(/\//g, "-")}.pdf`;
+      return sendEmail(subject, emailHTML, recipients, [{ filename: fname, content: uint8ToBase64(pdfBytes) }]);
+    })
+    .then(r => { console.log(`[webhook] email ok=${r.ok} via=${(r as any).via} ${r.reason || ""}`); return r; })
+    .catch(e => { console.log("[webhook] email error:", e); return { ok: false, reason: String(e) } as any; });
+
+  if (awaitEmail) {
+    const email = await emailJob;
+    return { duplicate: false, donation, email, recipients };
+  }
+  bg(emailJob);
+  return { duplicate: false, donation };
+}
+
 // POST /razorpay/webhook — Server-side fallback: records donations that the
 // browser failed to save (tab closed, network drop, crash after payment).
 // Configure in Razorpay Dashboard → Webhooks → payment.captured event.
@@ -1352,20 +1482,20 @@ app.post("/make-server-a0af4170/razorpay/webhook", async (c) => {
   try {
     const rawBody = await c.req.text();
 
-    // Verify Razorpay webhook signature
+    // Webhook signature is mandatory — without a secret anyone could forge a payment.
     const webhookSecret = Deno.env.get("RAZORPAY_WEBHOOK_SECRET");
-    if (webhookSecret) {
-      const signature = c.req.header("x-razorpay-signature") || "";
-      const enc = new TextEncoder();
-      const key = await crypto.subtle.importKey("raw", enc.encode(webhookSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-      const sig = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
-      const hex = Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, "0")).join("");
-      if (hex !== signature) {
-        console.log("[webhook] Invalid signature — rejected");
-        return c.json({ error: "Invalid signature" }, 400);
-      }
-    } else {
-      console.log("[webhook] RAZORPAY_WEBHOOK_SECRET not set — skipping signature check");
+    if (!webhookSecret) {
+      console.log("[webhook] RAZORPAY_WEBHOOK_SECRET not set — rejecting");
+      return c.json({ error: "Webhook not configured" }, 503);
+    }
+    const signature = c.req.header("x-razorpay-signature") || "";
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey("raw", enc.encode(webhookSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = await crypto.subtle.sign("HMAC", key, enc.encode(rawBody));
+    const hex = Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, "0")).join("");
+    if (hex !== signature) {
+      console.log("[webhook] Invalid signature — rejected");
+      return c.json({ error: "Invalid signature" }, 400);
     }
 
     const event = JSON.parse(rawBody);
@@ -1375,77 +1505,47 @@ app.post("/make-server-a0af4170/razorpay/webhook", async (c) => {
     if (eventType === "payment.captured") {
       const payment = event?.payload?.payment?.entity;
       if (!payment) return c.json({ received: true });
-
-      const paymentId = payment.id;
-      const orderId   = payment.order_id;
-      const amountINR = Math.round(payment.amount / 100);
-
-      // Idempotency: skip if this payment was already recorded (client-side or earlier webhook)
-      const alreadyRecorded = await kv.get(`payment-recorded:${paymentId}`);
-      if (alreadyRecorded) {
-        console.log("[webhook] Already recorded:", paymentId);
-        return c.json({ received: true });
-      }
-
-      // Look up the donation intent stored when the Razorpay order was created
-      const intent = (await kv.get(`donation-intent:${orderId}`)) as any || {};
-
-      const donationId = `don-${Date.now()}`;
-      const receiptNo  = await getNextReceiptNo();
-      const donation = {
-        id:               donationId,
-        userId:           "guest",
-        userName:         intent.userName   || payment.email?.split("@")[0] || "Donor",
-        userEmail:        intent.userEmail  || payment.email || "",
-        causeId:          intent.causeId    || "general",
-        causeName:        intent.causeName  || "General Fund",
-        amount:           amountINR,
-        currency:         "INR",
-        frequency:        intent.frequency  || "one-time",
-        donorType:        intent.donorType  || "indian",
-        pan:              intent.pan        || "",
-        phone:            intent.phone      || payment.contact || "",
-        address:          intent.address    || "",
-        country:          intent.country    || "India",
-        paymentId,
-        razorpayOrderId:  orderId,
-        status:           "success" as const,
-        certificate80G:   !!intent.certificate80G,
-        createdAt:        new Date().toISOString(),
-        receiptNo,
-        paymentMode:      "Online",
-        impactDescription: "",
-      };
-
-      await kv.set(`donation:${donationId}`, donation);
-      await kv.set(`payment-recorded:${paymentId}`, { donationId, ts: Date.now() });
-      await kv.del(`donation-intent:${orderId}`).catch(() => {});
-      console.log(`[webhook] ✅ Donation saved via webhook: ${donationId} paymentId=${paymentId} amount=${amountINR}`);
-
-      // Send receipt email (non-blocking)
-      const recipients = [...NOTIFY_EMAILS];
-      if (donation.userEmail && !NOTIFY_EMAILS.includes(donation.userEmail)) recipients.push(donation.userEmail);
-      const cause80GEnabled = await getCause80GEnabled(donation.causeId);
-      const send80G = cause80GEnabled && donation.certificate80G;
-      const emailHTML = generateThankYouEmailHTML(donation, send80G);
-      const subject = send80G
-        ? `✅ Income Tax Deduction Certificate: ${receiptNo} | ${donation.userName} | ₹${amountINR.toLocaleString("en-IN")}`
-        : `✅ Donation Receipt: ${receiptNo} | ${donation.userName} | ₹${amountINR.toLocaleString("en-IN")}`;
-      generateCertificatePDFBytes(donation)
-        .then(pdfBytes => {
-          const fname = send80G
-            ? `Income-Tax-Certificate-${receiptNo.replace(/\//g, "-")}.pdf`
-            : `Donation-Receipt-${receiptNo.replace(/\//g, "-")}.pdf`;
-          return sendEmail(subject, emailHTML, recipients, [{ filename: fname, content: uint8ToBase64(pdfBytes) }]);
-        })
-        .then(r => console.log(`[webhook] email ok=${r.ok}`))
-        .catch(e => console.log("[webhook] email error:", e));
+      const r = await recordCapturedPayment(payment, false);
+      if (r.duplicate) console.log("[webhook] Already recorded:", payment.id);
     }
 
     return c.json({ received: true });
   } catch (e) {
     console.log("[webhook] Error:", e);
     return c.json({ error: "Webhook processing failed" }, 500);
+  }
+});
+
+// POST /razorpay/reconcile — recover a paid-but-unrecorded payment.
+// Guarded by RECONCILE_TOKEN. Fetches the payment from Razorpay itself (never trusts the caller),
+// records it if captured, and returns the email result synchronously.
+app.post("/make-server-a0af4170/razorpay/reconcile", async (c) => {
+  try {
+    const expected = Deno.env.get("RECONCILE_TOKEN");
+    const given = c.req.header("x-reconcile-token") || "";
+    if (!expected || given.length !== expected.length || given !== expected) return c.json({ error: "Forbidden" }, 403);
+
+    const { paymentId } = await c.req.json();
+    if (!paymentId || !/^pay_[A-Za-z0-9]+$/.test(paymentId)) return c.json({ error: "paymentId required" }, 400);
+    const keyId = Deno.env.get("RAZORPAY_KEY_ID"), keySecret = Deno.env.get("RAZORPAY_KEY_SECRET");
+    if (!keyId || !keySecret) return c.json({ error: "Razorpay keys missing" }, 500);
+
+    const res = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
+      headers: { Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}` },
+    });
+    const payment = await res.json();
+    if (!res.ok) return c.json({ error: payment?.error?.description || "Razorpay lookup failed" }, 502);
+    if (payment.status !== "captured") return c.json({ error: `Payment status is "${payment.status}", not captured`, status: payment.status }, 409);
+
+    const r: any = await recordCapturedPayment(payment, true);
+    return c.json({
+      success: true, duplicate: r.duplicate, donationId: r.donationId || r.donation?.id,
+      receiptNo: r.donation?.receiptNo, amount: r.donation?.amount, donorEmail: r.donation?.userEmail,
+      email: r.email, recipients: r.recipients,
+    });
+  } catch (e) {
+    console.log("[reconcile] Error:", e);
+    return c.json({ error: String(e) }, 500);
   }
 });
 
@@ -1477,13 +1577,26 @@ app.post("/make-server-a0af4170/donations", async (c) => {
     }
 
     if (orderId && paymentId && !String(orderId).startsWith("order_MOCK")) {
-      if (!signature) {
-        console.log("[donations] Missing signature for real order:", orderId);
-        return c.json({ error: "Payment signature required" }, 400);
-      }
       try {
         const keySecret = Deno.env.get("RAZORPAY_KEY_SECRET");
-        if (keySecret) {
+        const keyId = Deno.env.get("RAZORPAY_KEY_ID");
+        if (!signature && keySecret && keyId) {
+          // No signature from the browser (older client / lost field): verify directly with Razorpay.
+          const pr = await fetch(`https://api.razorpay.com/v1/payments/${paymentId}`, {
+            headers: { Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}` },
+          });
+          const pay = await pr.json();
+          const okPay = pr.ok && pay.order_id === orderId && (pay.status === "captured" || pay.status === "authorized")
+            && Math.round(pay.amount / 100) === amount;
+          if (!okPay) {
+            console.log("[donations] Razorpay lookup rejected payment:", paymentId, pay?.status, pay?.order_id);
+            return c.json({ error: "Payment verification failed" }, 400);
+          }
+          console.log("[donations] Verified via Razorpay API (no signature supplied):", paymentId);
+        } else if (!signature) {
+          console.log("[donations] Missing signature for real order:", orderId);
+          return c.json({ error: "Payment signature required" }, 400);
+        } else if (keySecret) {
           const enc = new TextEncoder();
           const key = await crypto.subtle.importKey("raw", enc.encode(keySecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
           const sig = await crypto.subtle.sign("HMAC", key, enc.encode(`${orderId}|${paymentId}`));
@@ -1554,23 +1667,23 @@ app.post("/make-server-a0af4170/donations", async (c) => {
       if (send80G) {
         const emailHTML = generateThankYouEmailHTML(donation, true);
         const subject = `✅ Income Tax Deduction Certificate: ${donation.receiptNo} | ${donation.userName} | ₹${donation.amount.toLocaleString("en-IN")}`;
-        generateCertificatePDFBytes(donation)
+        bg(generateCertificatePDFBytes(donation)
           .then(pdfBytes => {
             const attachments = [{ filename: `Income-Tax-Certificate-${donation.receiptNo.replace(/\//g, "-")}.pdf`, content: uint8ToBase64(pdfBytes) }];
             return sendEmail(subject, emailHTML, recipients, attachments);
           })
-          .then(r => console.log(`[donations] certificate email ok=${r.ok} to=${recipients.join(",")}`))
-          .catch(e => console.log("[donations] certificate email error:", e));
+          .then(r => console.log(`[donations] certificate email ok=${r.ok} via=${r.via} ${r.reason || ""} to=${recipients.join(",")}`))
+          .catch(e => console.log("[donations] certificate email error:", e)));
       } else {
         const emailHTML = generateThankYouEmailHTML(donation, false);
         const subject = `✅ Donation Receipt: ${donation.receiptNo} | ${donation.userName} | ₹${donation.amount.toLocaleString("en-IN")}`;
-        generateCertificatePDFBytes(donation)
+        bg(generateCertificatePDFBytes(donation)
           .then(pdfBytes => {
             const attachments = [{ filename: `Donation-Receipt-${donation.receiptNo.replace(/\//g, "-")}.pdf`, content: uint8ToBase64(pdfBytes) }];
             return sendEmail(subject, emailHTML, recipients, attachments);
           })
-          .then(r => console.log(`[donations] receipt email ok=${r.ok}`))
-          .catch(e => console.log("[donations] receipt email error:", e));
+          .then(r => console.log(`[donations] receipt email ok=${r.ok} via=${r.via} ${r.reason || ""}`))
+          .catch(e => console.log("[donations] receipt email error:", e)));
       }
     } else {
       // Failed payment notification
