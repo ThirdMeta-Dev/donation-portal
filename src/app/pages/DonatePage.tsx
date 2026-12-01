@@ -117,7 +117,7 @@ export function DonatePage() {
     return Object.keys(errs).length === 0;
   };
 
-  const saveAndRedirect = async (paymentId: string, orderId?: string) => {
+  const saveAndRedirect = async (paymentId: string, orderId?: string, razorpaySignature?: string) => {
     const { data: { session } } = await supabase.auth.getSession();
     const currentUserId = session?.user?.id || user?.id || "guest";
     const currentEmail  = session?.user?.email || user?.email || email;
@@ -138,6 +138,7 @@ export function DonatePage() {
       country: country || (donorType === "indian" ? "India" : ""),
       paymentId,
       razorpayOrderId: orderId || null,
+      razorpay_signature: razorpaySignature || null,
       status: "success" as const,
       certificate80G: selectedCause80G && taxReceipt && (donorType === "indian" || donorType === "nri"),
       createdAt: new Date().toISOString(),
@@ -148,8 +149,12 @@ export function DonatePage() {
     try {
       const result = await donationApi.save(donation);
       navigate("/thank-you", { state: (result as any).donation || donation });
-    } catch {
-      navigate("/thank-you", { state: donation });
+    } catch (e: any) {
+      // Payment is captured at Razorpay even if our save failed — the server webhook will
+      // record it. Never hide this: tell the donor and keep the payment ID visible.
+      console.error("[donate] save failed after capture:", paymentId, e);
+      setPayError(`Your payment (ID: ${paymentId}) was received, but we could not generate your receipt right now (${e?.message || "network error"}). Do not pay again — your receipt will be emailed shortly, or contact support with this payment ID.`);
+      setPayProcessing(false);
     }
   };
 
@@ -165,7 +170,16 @@ export function DonatePage() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json", "Authorization": `Bearer ${publicAnonKey}` },
-          body: JSON.stringify({ amount: finalAmount, currency: "INR", receipt: receiptNo }),
+          body: JSON.stringify({
+            amount: finalAmount, currency: "INR", receipt: receiptNo,
+            userName: isAnonymous ? "Anonymous" : name,
+            userEmail: (user?.email || email || ""),
+            phone: phone || "", pan: (pan || "").toUpperCase(), address: address || "",
+            country: country || (donorType === "indian" ? "India" : ""),
+            causeId: cause?.id || "general", causeName: cause?.title || "General Fund",
+            frequency, donorType,
+            certificate80G: !!(selectedCause80G && taxReceipt && (donorType === "indian" || donorType === "nri")),
+          }),
         }
       );
       const orderData = await orderRes.json();
@@ -201,7 +215,7 @@ export function DonatePage() {
               }
             );
           } catch (_) {}
-          await saveAndRedirect(response.razorpay_payment_id, response.razorpay_order_id);
+          await saveAndRedirect(response.razorpay_payment_id, response.razorpay_order_id, response.razorpay_signature);
         },
         prefill: { name: name || "", email: email || "", contact: phone || "" },
         notes: { cause: cause?.title || "General Fund", pan: pan || "", donorType, frequency },
